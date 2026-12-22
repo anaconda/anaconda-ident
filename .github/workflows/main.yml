@@ -23,14 +23,20 @@ defaults:
   run:
     shell: bash -el {0}
 
+# No token permissions by default; each job requests what it needs.
+permissions: {}
+
 jobs:
   build:
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     steps:
     - name: Retrieve the source code
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         fetch-depth: 0
+        persist-credentials: false
     - name: Setup Miniconda
       uses: conda-incubator/setup-miniconda@be893c923ea9cf1cf7cd510fbdde27c7e18cbdcb # v4.1.0
       with:
@@ -57,12 +63,15 @@ jobs:
   # This is just to test that the windows build process works. We do not
   # actually use this artifact.
   build-win:
+    permissions:
+      contents: read
     runs-on: windows-latest
     steps:
     - name: Retrieve the source code
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         fetch-depth: 0
+        persist-credentials: false
     - name: Setup Miniconda
       uses: conda-incubator/setup-miniconda@be893c923ea9cf1cf7cd510fbdde27c7e18cbdcb # v4.1.0
       with:
@@ -77,6 +86,13 @@ jobs:
         conda install conda-forge::conda-build
         conda build conda.recipe
   tests:
+    permissions:
+      contents: read
+    env:
+      # The tests only compare this as a string. The activation heartbeat may
+      # also send it in a HEAD request, which fails silently by design, so no
+      # real credential is needed here.
+      TEST_REPO_TOKEN: ci-placeholder-not-a-real-token
     needs: build
     strategy:
       fail-fast: false
@@ -90,6 +106,8 @@ jobs:
     steps:
     - name: Retrieve the source code
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
     - name: Download build artfiacts
       uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       with:
@@ -114,7 +132,7 @@ jobs:
         conda create -p ./testenv/envs/testchild1 --yes
         conda create -p ./testenv/envs/testchild2 --yes
         [ -n "$CONDA_PREFIX" ] || CONDA_PREFIX=$CONDA
-        bash tests/test_installer.sh ${{ secrets.ANACONDA_TOKEN }} $aid_version ${{ matrix.cversion }}
+        bash tests/test_installer.sh "$TEST_REPO_TOKEN" $aid_version ${{ matrix.cversion }}
         if [[ ${{ matrix.cversion }} = 23.7.1 || ${{ matrix.cversion }} = 23.9.0 ]]; then
           conda config --set solver classic
         fi
@@ -130,7 +148,8 @@ jobs:
         python test_config.py
     - name: Run the installer (Windows)
       if: matrix.os == 'windows-latest'
-      shell: cmd
+      # The silent installer invocation needs cmd.exe (start /wait).
+      shell: cmd # zizmor: ignore[misfeature]
       run: start /wait AIDTest-1.0-Windows-x86_64.exe /S /D=%USERPROFILE%\aidtest
     - name: Run the installer (Unix)
       if: matrix.os != 'windows-latest'
@@ -138,9 +157,12 @@ jobs:
     - name: Test the installed environment
       run: |
         export ANACONDA_IDENT_DEBUG=1 ANACONDA_IDENT_RAISE=1
-        bash tests/test_environment.sh ~/aidtest ${{ secrets.ANACONDA_TOKEN }}
+        bash tests/test_environment.sh ~/aidtest "$TEST_REPO_TOKEN"
+  # Publishing runs only for pushes to main and tags, never for pull
+  # requests, so pull request runs get no secrets.
   upload:
     needs: [tests, build-win]
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
     - name: Download artifacts
@@ -158,12 +180,13 @@ jobs:
     - name: List packages
       run: find conda-bld
     - name: Upload to anaconda.org
-      if: github.event_name == 'push'
+      env:
+        ANACONDA_TOKEN: ${{ secrets.ANACONDA_TOKEN }}
       run: |
         # https://github.com/anaconda/anaconda-client/pull/795
         conda install 'anaconda-client>=1.13.1'
-        [[ ${{ github.ref }} =~ ^refs/tags/ ]] || export LABEL="--label dev"
-        anaconda --verbose --token ${{ secrets.ANACONDA_TOKEN }} upload --user ctools $LABEL conda-bld/*/*.conda --force
+        [[ "$GITHUB_REF" =~ ^refs/tags/ ]] || export LABEL="--label dev"
+        anaconda --verbose --token $ANACONDA_TOKEN upload --user ctools $LABEL conda-bld/*/*.conda --force
   # Required status check. It must run (and fail) when an upstream job fails:
   # GitHub treats a *skipped* required check as passing, so a plain `needs:`
   # gate lets auto-merge proceed on a red build. always() rather than
